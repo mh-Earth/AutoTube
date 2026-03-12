@@ -1,14 +1,17 @@
 """
 audio.py  —  MoviePy v2
-Loads a music track, trims it from a random start point,
-and applies fade-in / fade-out to match the video duration.
+Loads a music track, trims from a given/random start point,
+and applies volume scaling and fade-in / fade-out.
+
+Fades are applied manually via numpy to avoid MoviePy fx compatibility issues.
 """
 
 import random
 from pathlib import Path
 
+import numpy as np
 from moviepy import AudioFileClip
-from moviepy.audio import fx as afx
+from moviepy.audio.fx import MultiplyVolume
 
 from config import (
     AUDIO_EXTENSIONS,
@@ -63,7 +66,7 @@ def _load_audio(audio_path: str) -> AudioFileClip:
     except Exception as exc:
         raise AudioLoadError(
             f"Could not open '{audio_path}'. "
-            f"Ensure it is a valid audio file (mp3, wav, aac …).\n"
+            f"Ensure it is a valid audio file (mp3, wav, aac ...).\n"
             f"Original error: {exc}"
         ) from exc
 
@@ -80,8 +83,39 @@ def _random_start(track_duration: float, output_duration: float) -> float:
             f"Audio track is {track_duration:.2f}s but {output_duration:.2f}s "
             f"is required. Use a longer track or reduce the video duration."
         )
-    max_start = track_duration - output_duration
-    return round(random.uniform(0, max_start), 3)
+    return round(random.uniform(0, track_duration - output_duration), 6)
+
+
+def _apply_fades_numpy(
+    clip: AudioFileClip,
+    fade_in: float,
+    fade_out: float,
+) -> AudioFileClip:
+    """
+    Apply fade-in and fade-out by manipulating the raw audio array directly.
+    This avoids all MoviePy fx class compatibility issues.
+    """
+    fps      = clip.fps
+    duration = clip.duration
+    frames   = clip.to_soundarray(fps=fps).copy()   # shape: (n_samples, n_channels)
+    n        = len(frames)
+
+    if fade_in > 0:
+        fi_samples = min(int(fade_in * fps), n)
+        ramp = np.linspace(0.0, 1.0, fi_samples)
+        frames[:fi_samples] *= ramp[:, np.newaxis]
+        log.info(f"Fade-in  : {fade_in:.2f}s  ({fi_samples} samples)")
+
+    if fade_out > 0:
+        fo_samples = min(int(fade_out * fps), n)
+        ramp = np.linspace(1.0, 0.0, fo_samples)
+        frames[-fo_samples:] *= ramp[:, np.newaxis]
+        log.info(f"Fade-out : {fade_out:.2f}s  ({fo_samples} samples)")
+
+    # Rebuild the clip from the modified array
+    from moviepy import AudioArrayClip
+    faded = AudioArrayClip(frames, fps=fps)
+    return faded
 
 
 # ---------------------------------------------------------------------------
@@ -91,60 +125,70 @@ def _random_start(track_duration: float, output_duration: float) -> float:
 def prepare_audio(
     audio_path: str,
     duration: float,
-    fade_in:  float = DEFAULT_AUDIO_FADEIN,
+    volume: float   = 1.0,
+    start: float | None = None,
+    fade_in: float  = DEFAULT_AUDIO_FADEIN,
     fade_out: float = DEFAULT_AUDIO_FADEOUT,
-    volume:   float = 1.0,
 ) -> AudioFileClip:
     """
-    Load an audio file, trim a random segment, and apply fades.
+    Load, trim, volume-scale, and fade an audio file.
 
     Parameters
     ----------
     audio_path : path to an audio file (mp3, wav, aac, m4a, ogg)
     duration   : desired output length in seconds
-    fade_in    : fade-in length in seconds (0 = no fade)
-    fade_out   : fade-out length in seconds (0 = no fade)
-    volume     : volume multiplier (1.0 = original)
+    volume     : volume multiplier (1.0 = original, 0.5 = half, 1.5 = louder)
+    start      : start time in seconds (None = random)
+    fade_in    : fade-in duration in seconds (0 = no fade)
+    fade_out   : fade-out duration in seconds (0 = no fade)
 
     Returns
     -------
-    An AudioFileClip trimmed and faded, ready to attach to a VideoClip.
+    An AudioFileClip ready to attach to a VideoClip.
     """
     _validate_inputs(audio_path, duration)
     clip = _load_audio(audio_path)
 
     try:
-        # Clamp fades so they don't overlap
-        total_fade = fade_in + fade_out
-        if total_fade > duration:
-            ratio   = duration / total_fade
-            fade_in  = round(fade_in  * ratio * 0.45, 3)
-            fade_out = round(fade_out * ratio * 0.45, 3)
-            log.warning(
-                f"Fades clamped to fit duration "
-                f"(fade_in={fade_in}s, fade_out={fade_out}s)."
-            )
+        # --- Resolve start time ---
+        if start is not None:
+            if start < 0:
+                raise InvalidDurationError(f"audio_start must be >= 0, got: {start}")
+            if start + duration > clip.duration:
+                raise AudioTooShortError(
+                    f"audio_start={start}s + duration={duration}s exceeds "
+                    f"track length of {clip.duration:.2f}s."
+                )
+        else:
+            start = _random_start(clip.duration, duration)
 
-        start = _random_start(clip.duration, duration)
-        end   = round(start + duration, 3)
+        end = round(start + duration, 6)
+        log.info(f"Audio  : {Path(audio_path).name}  ({clip.duration:.1f}s)")
+        log.info(f"Trim   : {start:.3f}s -> {end:.3f}s  ({duration:.1f}s)")
 
-        log.info(f"Audio   : {Path(audio_path).name}"
-                 f"  ({clip.duration:.1f}s)")
-        log.info(f"Trim    : {start:.3f}s → {end:.3f}s  ({duration:.1f}s)")
-
-        # MoviePy v2: fades applied via with_effects()
         trimmed = clip.subclipped(start, end)
 
+        # --- Volume ---
         if volume != 1.0:
-            trimmed = trimmed.with_volume_scaled(volume)
+            try:
+                trimmed = trimmed.with_effects([MultiplyVolume(volume)])
+                log.info(f"Volume : {volume}x")
+            except Exception as e:
+                log.warning(f"Volume effect failed, skipping: {e}")
 
-        effects = []
-        if fade_in > 0:
-            effects.append(afx.AudioFadeIn(fade_in))
-        if fade_out > 0:
-            effects.append(afx.AudioFadeOut(fade_out))
-        if effects:
-            trimmed = trimmed.with_effects(effects)
+        # --- Fades (numpy-based, always reliable) ---
+        total_fade = fade_in + fade_out
+        if total_fade > 0:
+            # Clamp so fades don't overlap
+            if total_fade > duration:
+                ratio    = duration / total_fade
+                fade_in  = round(fade_in  * ratio * 0.45, 3)
+                fade_out = round(fade_out * ratio * 0.45, 3)
+                log.warning(
+                    f"Fades clamped to fit duration "
+                    f"(fade_in={fade_in}s, fade_out={fade_out}s)."
+                )
+            trimmed = _apply_fades_numpy(trimmed, fade_in, fade_out)
 
         log.info(f"Audio ready  ({trimmed.duration:.1f}s) ✓")
         return trimmed

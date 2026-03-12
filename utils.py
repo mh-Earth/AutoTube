@@ -130,6 +130,65 @@ def pick_random_asset(directory: Path | str, allowed_extensions: set) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Smart asset path resolver
+# ---------------------------------------------------------------------------
+
+def resolve_asset_path(given: str, asset_dir: Path) -> Path:
+    """
+    Resolve a file path intelligently:
+
+    - Absolute path  → use as-is, raise FileNotFoundError if missing
+    - Relative path  → search inside *asset_dir* first (by filename),
+                       then fall back to path relative to cwd.
+
+    Parameters
+    ----------
+    given      : the string the user passed (absolute or relative)
+    asset_dir  : the assets subfolder to search first (e.g. BACKGROUNDS_DIR)
+
+    Returns
+    -------
+    Resolved absolute Path to the file.
+
+    Raises
+    ------
+    FileNotFoundError if the file cannot be found anywhere.
+    """
+    p = Path(given)
+
+    # --- Absolute path: trust it completely ---
+    if p.is_absolute():
+        if not p.exists():
+            raise FileNotFoundError(
+                f"File not found at absolute path: '{p}'"
+            )
+        return p
+
+    # --- Relative path: try assets folder first ---
+    # Match by filename only (ignores any subdirectory the user typed)
+    candidate_in_assets = asset_dir / p.name
+    if candidate_in_assets.exists():
+        return candidate_in_assets.resolve()
+
+    # Also try the full relative path inside assets
+    candidate_in_assets_full = asset_dir / p
+    if candidate_in_assets_full.exists():
+        return candidate_in_assets_full.resolve()
+
+    # --- Fall back to cwd-relative ---
+    candidate_cwd = Path.cwd() / p
+    if candidate_cwd.exists():
+        return candidate_cwd.resolve()
+
+    raise FileNotFoundError(
+        f"Could not find '{given}'.\n"
+        f"  Searched in assets folder : '{asset_dir}'\n"
+        f"  Searched relative to cwd  : '{Path.cwd()}'\n"
+        f"  Tip: use an absolute path to point anywhere on your system."
+    )
+
+
+# ---------------------------------------------------------------------------
 # Filename helpers
 # ---------------------------------------------------------------------------
 

@@ -87,7 +87,7 @@ def _random_start(clip_duration: float, output_duration: float) -> float:
             f"requested. Use a longer video or reduce the output duration."
         )
     max_start = clip_duration - output_duration
-    return round(random.uniform(0, max_start), 3)
+    return round(random.uniform(0, max_start), 6)
 
 
 def _crop_to_portrait(clip: VideoFileClip) -> VideoFileClip:
@@ -126,38 +126,51 @@ def _resize_to_target(clip: VideoFileClip) -> VideoFileClip:
 # Public API
 # ---------------------------------------------------------------------------
 
-def prepare_background(video_path: str, duration: float) -> VideoFileClip:
+def prepare_background(video_path: str, duration: float, start: float | None = None) -> VideoFileClip:
     """
-    Full pipeline: validate → load → random trim → 9:16 crop → 1080×1920 resize.
+    Full pipeline: validate → load → trim → 9:16 crop → 1080×1920 resize.
 
     Parameters
     ----------
     video_path : path to any background video file
     duration   : desired output length in seconds
+    start      : start time in seconds (None = random)
 
     Returns
     -------
-    A 1080×1920 VideoFileClip trimmed to *duration* seconds from a random point.
+    A 1080×1920 VideoFileClip trimmed to *duration* seconds.
     """
     _validate_inputs(video_path, duration)
     clip = _load_clip(video_path)
 
     try:
-        start = _random_start(clip.duration, duration)
-        end   = round(start + duration, 3)
+        if start is not None:
+            # Validate the provided start time
+            if start < 0:
+                raise InvalidDurationError(f"video_start must be >= 0, got: {start}")
+            if start + duration > clip.duration:
+                raise VideoTooShortError(
+                    f"video_start={start}s + duration={duration}s exceeds "
+                    f"video length of {clip.duration:.2f}s."
+                )
+        else:
+            start = _random_start(clip.duration, duration)
+
+        end = round(start + duration, 6)
 
         log.info(f"Source  : {os.path.basename(video_path)}"
-                 f"  ({clip.duration:.1f}s  {clip.size[0]}×{clip.size[1]})")
-        log.info(f"Trim    : {start:.3f}s → {end:.3f}s  ({duration:.1f}s)")
+                 f"  ({clip.duration:.1f}s  {clip.size[0]}x{clip.size[1]})")
+        log.info(f"Trim    : {start:.3f}s -> {end:.3f}s  ({duration:.1f}s)"
+                 + ("  [fixed]" if start is not None else "  [random]"))
 
         trimmed = clip.subclipped(start, end)
         cropped = _crop_to_portrait(trimmed)
 
-        log.info(f"Cropped : {cropped.size[0]}×{cropped.size[1]}")
+        log.info(f"Cropped : {cropped.size[0]}x{cropped.size[1]}")
 
         resized = _resize_to_target(cropped)
 
-        log.info(f"Ready   : {resized.size[0]}×{resized.size[1]} ✓")
+        log.info(f"Ready   : {resized.size[0]}x{resized.size[1]} ✓")
         return resized
 
     except BackgroundVideoError:
