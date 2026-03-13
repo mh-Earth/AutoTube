@@ -22,7 +22,7 @@ from moviepy import CompositeVideoClip, AudioFileClip, VideoFileClip, ImageClip,
 
 import subprocess
 
-from config import VIDEO_FPS, OUTPUT_CODEC, OUTPUT_AUDIO_CODEC, SPLIT_RENDER_FPS, OUTPUT_PRESET, OUTPUT_THREADS
+from config import VIDEO_FPS, OUTPUT_CODEC, OUTPUT_AUDIO_CODEC, SPLIT_RENDER_FPS, DUAL_RENDER_FPS, OUTPUT_PRESET, OUTPUT_THREADS
 from utils import get_logger, ensure_dir, timestamped_filename, format_duration
 
 log = get_logger(__name__)
@@ -315,13 +315,16 @@ def compose_video(
     _print_header("Full-screen layout", background.duration, VIDEO_FPS, encoder_label)
     t0 = time.time()
 
-    layers = [background]
+    dur = background.duration
+    def _pin(clip): return clip.with_duration(dur)
+
+    layers = [_pin(background)]
     if text_overlay is not None:
-        layers.append(text_overlay)
-    layers.append(meme_overlay)
+        layers.append(_pin(text_overlay))
+    layers.append(_pin(meme_overlay))
 
     composite = CompositeVideoClip(layers, size=background.size)
-    composite = composite.with_duration(background.duration)
+    composite = composite.with_duration(dur)
 
     clips = [background, meme_overlay, audio] + ([text_overlay] if text_overlay else [])
     _render(composite, audio, output_path, VIDEO_FPS, clips, preset=preset, force_cpu=force_cpu)
@@ -353,15 +356,84 @@ def compose_split_video(
     _print_header("Split layout", background.duration, SPLIT_RENDER_FPS, encoder_label)
     t0 = time.time()
 
-    layers = [background, gameplay, slideshow]
+    dur = background.duration
+    def _pin(clip): return clip.with_duration(dur)
+
+    layers = [_pin(background), _pin(gameplay), _pin(slideshow)]
     if text_overlay is not None:
-        layers.append(text_overlay)
+        layers.append(_pin(text_overlay))
 
     composite = CompositeVideoClip(layers, size=background.size)
-    composite = composite.with_duration(background.duration)
+    composite = composite.with_duration(dur)
 
     clips = [background, gameplay, slideshow, audio] + ([text_overlay] if text_overlay else [])
     _render(composite, audio, output_path, SPLIT_RENDER_FPS, clips, preset=preset, force_cpu=force_cpu)
+
+    _print_footer(output_path, time.time() - t0)
+    log.info(f"Saved → {output_path}")
+    return output_path
+
+
+def compose_dual_video(
+    focus: VideoFileClip,
+    distraction: VideoFileClip,
+    seam: ImageClip,
+    audio: AudioFileClip,
+    duration: float,
+    output_dir: Path,
+    filename: str | None = None,
+    background: Optional[ImageClip] = None,
+    text_overlay: Optional[ImageClip] = None,
+    preset: str = OUTPUT_PRESET,
+    force_cpu: bool = False,
+) -> Path:
+    """
+    Dual layout: background image + focus (left) + distraction (right) + gradient seam + optional text.
+
+    background : ImageClip covering the full canvas (from prepare_dual_background).
+                 Falls back to a plain black ColorClip if None.
+    """
+    from moviepy import ColorClip
+    from config import VIDEO_W, VIDEO_H
+
+    ensure_dir(output_dir)
+    filename = filename or timestamped_filename("meme_video_dual", "mp4")
+    if not filename.endswith(".mp4"):
+        filename += ".mp4"
+    output_path = output_dir / filename
+
+    _, _, encoder_label = get_encoder(force_cpu)
+    _print_header("Dual layout", duration, DUAL_RENDER_FPS, encoder_label)
+    t0 = time.time()
+
+    # Base canvas — use the background image if provided, otherwise black
+    if background is not None:
+        canvas = background
+    else:
+        canvas = ColorClip(size=(VIDEO_W, VIDEO_H), color=(0, 0, 0), duration=duration)
+
+    # ── Force every layer to exactly `duration` ────────────────────────────
+    # CompositeVideoClip freezes on the frame of whichever layer ends first.
+    # Even a 0.03s float drift between clips causes a visible stutter/freeze.
+    # Calling with_duration() on each layer forces MoviePy to loop/trim them
+    # all to the same length before handing them to the compositor.
+    def _pin(clip):
+        return clip.with_duration(duration)
+
+    canvas      = _pin(canvas)
+    focus       = _pin(focus)
+    distraction = _pin(distraction)
+    seam        = _pin(seam)
+
+    layers = [canvas, focus, distraction, seam]
+    if text_overlay is not None:
+        layers.append(_pin(text_overlay))
+
+    composite = CompositeVideoClip(layers, size=(VIDEO_W, VIDEO_H))
+    composite = composite.with_duration(duration)
+
+    clips = [canvas, focus, distraction, seam, audio] + ([text_overlay] if text_overlay else [])
+    _render(composite, audio, output_path, DUAL_RENDER_FPS, clips, preset=preset, force_cpu=force_cpu)
 
     _print_footer(output_path, time.time() - t0)
     log.info(f"Saved → {output_path}")

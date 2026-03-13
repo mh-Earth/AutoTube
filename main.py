@@ -15,7 +15,7 @@ from audio import prepare_audio, AudioError
 from background_video import (
     prepare_background, BackgroundVideoError, VIDEO_EXTENSIONS,
 )
-from composer import compose_video, compose_split_video, ComposerError, list_encoders
+from composer import compose_video, compose_split_video, compose_dual_video, ComposerError, list_encoders
 from config import (
     BACKGROUNDS_DIR,
     MUSIC_DIR,
@@ -35,10 +35,17 @@ from config import (
     MEME_BORDER_WIDTH, MEME_BORDER_COLOR, MEME_BORDER_RADIUS,
     # Split layout
     GAMEPLAY_DIR, SLIDE_DURATION, SLIDE_TRANSITION, SPLIT_RENDER_FPS,
+    # Dual layout
+    DUAL_FOCUS_DIR, DUAL_DISTRACTION_DIR, DUAL_BG_DIR,
     # Render
     OUTPUT_PRESET,
 )
 from gameplay_video import prepare_gameplay, GameplayVideoError
+from dual_video import (
+    prepare_focus_video, prepare_distraction_video, make_seam_gradient,
+    prepare_dual_background,
+    DualVideoError, FocusVideoNotFoundError, FocusVideoLoadError, DistractionVideoError,
+)
 from slideshow import create_meme_slideshow, SlideshowError
 from overlay import create_meme_overlay, OverlayError
 from reddit import fetch_and_download_memes, RedditError
@@ -95,13 +102,22 @@ def generate_video(
     meme_border_color: tuple = MEME_BORDER_COLOR,
     meme_border_radius: int = MEME_BORDER_RADIUS,
     # Split layout
-    layout: str = "full",                       # "full" | "split"
-    gameplay_path: str | list[str] | None = None,  # single path, list of paths, or None = random
+    layout: str = "full",                       # "full" | "split" | "dual"
+    gameplay_path: str | list[str] | None = None,
     gameplay_start: float | None = None,
-    gameplay_speed: float = 1.0,                # playback speed (2.0 = 2× faster, 0.5 = half)
+    gameplay_speed: float = 1.0,
     slide_duration: float = SLIDE_DURATION,
     slide_transition: float = SLIDE_TRANSITION,
     meme_count: int | None = None,
+    # Dual layout
+    focus_path: str | None = None,              # left/main video (None = random from dual/focus/)
+    focus_start: float | None = None,           # start offset in focus video
+    focus_max_duration: float | None = None,    # cap duration (None = full length)
+    distraction_path: str | list[str] | None = None,  # right video(s)
+    distraction_start: float | None = None,
+    distraction_speed: float = 1.0,
+    loop_distraction: bool = False,   # False = stitch others from dual/distraction/; True = repeat same clip
+    dual_bg_path: str | None = None,   # background image path (None = random from dual/backgrounds/; "none" = plain black)
     render_preset: str = OUTPUT_PRESET,
     force_cpu: bool = False,
 ) -> Path:
@@ -127,14 +143,19 @@ def generate_video(
     """
     subreddits = subreddits or DEFAULT_SUBREDDITS
 
-    if layout not in ("full", "split"):
-        raise ValueError(f"layout must be 'full' or 'split', got: {layout!r}")
+    if layout not in ("full", "split", "dual"):
+        raise ValueError(f"layout must be 'full', 'split', or 'dual', got: {layout!r}")
 
     import math
     n_memes = meme_count or (
         math.ceil(duration / slide_duration) if layout == "split" else 1
     )
     n_memes = max(1, n_memes)
+
+    # Dual layout: duration comes from the focus video, not from `duration` arg
+    # We still need 1 meme fetched for the text overlay context (or none if text disabled)
+    if layout == "dual":
+        n_memes = 1
 
     log.info("=" * 55)
     log.info(" Meme Video Generator")
@@ -145,6 +166,12 @@ def generate_video(
     if layout == "split":
         log.info(f" Memes      : {n_memes}  ×  {slide_duration}s each")
         log.info(f" Gameplay   : {gameplay_path or '(random from assets/gameplay)'}")
+    if layout == "dual":
+        if focus_path:
+            log.info(f" Focus      : {focus_path}" + (f" @ {focus_start}s" if focus_start else ""))
+        else:
+            log.info(" Focus      : (random from assets/dual/focus/)")
+        log.info(f" Distraction: {distraction_path or '(random from assets/dual/distraction/)'}  loop={loop_distraction}")
     if video_path:
         log.info(f" Video      : {video_path}" + (f" @ {video_start}s" if video_start is not None else " (random start)"))
     if audio_path:
@@ -154,8 +181,97 @@ def generate_video(
     log.info("=" * 55)
 
     # ------------------------------------------------------------------ #
-    # 1. Background video
+    # DUAL layout — completely different pipeline
     # ------------------------------------------------------------------ #
+    if layout == "dual":
+        log.info("[1/3] Preparing focus (left) video ...")
+        if focus_path:
+            resolved_focus = resolve_asset_path(focus_path, DUAL_FOCUS_DIR)
+        else:
+            resolved_focus = pick_random_asset(DUAL_FOCUS_DIR, VIDEO_EXTENSIONS)
+            log.info(f"      Focus : {resolved_focus.name}  (random from assets/dual/focus/)")
+        focus_clip, focus_audio, actual_duration = prepare_focus_video(
+            str(resolved_focus),
+            max_duration=focus_max_duration,
+            start=focus_start,
+        )
+        log.info(f"      Duration from focus video: {format_duration(actual_duration)}")
+
+        log.info("[2/3] Preparing distraction (right) video ...")
+        if distraction_path:
+            if isinstance(distraction_path, list):
+                resolved_distraction = [
+                    str(resolve_asset_path(p, DUAL_DISTRACTION_DIR)) for p in distraction_path
+                ]
+            else:
+                resolved_distraction = str(resolve_asset_path(distraction_path, DUAL_DISTRACTION_DIR))
+        else:
+            resolved_distraction = None  # auto-pick from assets/dual/distraction/
+
+        distraction_clip = prepare_distraction_video(
+            resolved_distraction,
+            duration=actual_duration,
+            start=distraction_start,
+            speed=distraction_speed,
+            loop=loop_distraction,
+        )
+
+        log.info("[3/3] Compositing & rendering ...")
+
+        # Text overlay — default to strip so it doesn't dim the video panels
+        text_clip = None
+        if text:
+            effective_mode = text_overlay_mode
+            if text_overlay_mode == TEXT_OVERLAY_MODE:
+                effective_mode = "strip"
+            text_clip = create_text_overlay(
+                text=text, duration=actual_duration,
+                position=text_position, opacity=text_opacity,
+                overlay_mode=effective_mode,
+                font_size=text_font_size, font_path=text_font_path,
+                text_color=text_color, shadow_enabled=shadow_enabled,
+                shadow_color=shadow_color, shadow_offset=shadow_offset,
+                shadow_blur=shadow_blur, text_blur_radius=text_blur_radius,
+                stroke_width=stroke_width, stroke_color=stroke_color,
+            )
+
+        seam = make_seam_gradient(duration=actual_duration)
+
+        # Background image — None = auto-pick; "none" sentinel = plain black
+        dual_bg = None
+        if dual_bg_path != "none":
+            resolved_bg = (
+                str(resolve_asset_path(dual_bg_path, DUAL_BG_DIR))
+                if dual_bg_path
+                else None
+            )
+            dual_bg = prepare_dual_background(resolved_bg, duration=actual_duration)
+
+        ensure_dir(OUTPUT_DIR)
+
+        output_path = compose_dual_video(
+            focus=focus_clip,
+            distraction=distraction_clip,
+            seam=seam,
+            audio=focus_audio,
+            duration=actual_duration,
+            output_dir=OUTPUT_DIR,
+            filename=output_name,
+            background=dual_bg,
+            text_overlay=text_clip,
+            preset=render_preset,
+            force_cpu=force_cpu,
+        )
+
+        cleanup_temp_files()
+        log.info(f"\n✓ Video saved to: {output_path}")
+        return output_path
+
+    # ------------------------------------------------------------------ #
+    # FULL / SPLIT layouts — standard pipeline
+    # ------------------------------------------------------------------ #
+
+    # 1. Background video
     log.info("[1/4] Preparing background video ...")
     if video_path:
         resolved_video = resolve_asset_path(video_path, BACKGROUNDS_DIR)
@@ -166,9 +282,7 @@ def generate_video(
         log.info(f"      Selected: {bg_path.name}")
         bg = prepare_background(str(bg_path), duration, start=video_start)
 
-    # ------------------------------------------------------------------ #
     # 2. Reddit memes
-    # ------------------------------------------------------------------ #
     log.info(f"[2/4] Fetching {n_memes} meme(s) from Reddit ...")
     with tempfile.TemporaryDirectory(prefix="meme_dl_") as tmp_dir:
         memes = fetch_and_download_memes(
@@ -180,9 +294,7 @@ def generate_video(
         for i, meme in enumerate(memes):
             log.info(f"      [{i+1}] r/{meme.subreddit}: \"{meme.title[:55]}\"")
 
-        # ---------------------------------------------------------------- #
         # 3. Audio
-        # ---------------------------------------------------------------- #
         log.info("[3/4] Preparing music ...")
         if audio_path:
             resolved_audio = resolve_asset_path(audio_path, MUSIC_DIR)
@@ -197,15 +309,12 @@ def generate_video(
                                   volume=audio_volume, start=audio_start,
                                   fade_in=audio_fade_in, fade_out=audio_fade_out)
 
-        # ---------------------------------------------------------------- #
-        # 4. Overlay + compose  (full or split)
-        # ---------------------------------------------------------------- #
+        # 4. Overlay + compose
         log.info("[4/4] Compositing & rendering ...")
 
-        # --- Text overlay (shared by both layouts) ---
+        # Text overlay — strip mode auto-applied in split layout
         text_clip = None
         if text:
-            # In split mode, default to strip so meme/gameplay panels aren't dimmed
             effective_mode = text_overlay_mode
             if layout == "split" and text_overlay_mode == TEXT_OVERLAY_MODE:
                 effective_mode = "strip"
@@ -223,7 +332,7 @@ def generate_video(
         ensure_dir(OUTPUT_DIR)
 
         if layout == "split":
-            # --- Slideshow (top panel) ---
+            # Slideshow (top panel)
             slideshow = create_meme_slideshow(
                 image_paths=[str(m.local_path) for m in memes],
                 total_duration=duration,
@@ -236,9 +345,8 @@ def generate_video(
                 border_radius=meme_border_radius,
             )
 
-            # --- Gameplay video (bottom panel) ---
+            # Gameplay video (bottom panel)
             if gameplay_path:
-                # Could be a single string or a list of paths
                 if isinstance(gameplay_path, list):
                     resolved_gameplay = [str(resolve_asset_path(p, GAMEPLAY_DIR)) for p in gameplay_path]
                     log.info(f"  Gameplay   : {len(resolved_gameplay)} file(s) to stitch")
@@ -267,7 +375,7 @@ def generate_video(
             )
 
         else:
-            # --- Single meme overlay (original full-screen mode) ---
+            # Full screen — single meme overlay
             meme_clip = create_meme_overlay(
                 str(memes[0].local_path), duration,
                 scale=meme_scale,
@@ -331,21 +439,48 @@ def _parse_args() -> argparse.Namespace:
 
     # --- Split layout ---
     split = parser.add_argument_group("split layout")
-    split.add_argument("--layout", choices=["full", "split"], default="full",
-        help="'full' = single meme fullscreen (default), 'split' = meme slideshow top + gameplay bottom")
+    split.add_argument("--layout", choices=["full", "split", "dual"], default="full",
+        help="'full' = single meme fullscreen, 'split' = slideshow+gameplay, 'dual' = side-by-side focus+distraction")
     split.add_argument("--gameplay", nargs="+", default=None,
-        help="Gameplay video(s) for the bottom panel. Pass one filename for a single video (looped if too short), "
-             "or multiple filenames to stitch them in order. Defaults to a random video from assets/gameplay/")
+        help="Gameplay video(s) for the bottom panel (split layout). "
+             "Pass one or more filenames; defaults to random from assets/gameplay/")
     split.add_argument("--gameplay-start", type=float, default=None,
         help="Start time in seconds within the first gameplay video (default: random)")
     split.add_argument("--gameplay-speed", type=float, default=1.0,
-        help="Gameplay playback speed multiplier: 2.0=2× faster, 0.5=half speed, 1.0=normal (default: 1.0)")
+        help="Gameplay playback speed multiplier (default: 1.0)")
     split.add_argument("--slide-duration", type=float, default=SLIDE_DURATION,
         help=f"Seconds each meme is shown in the slideshow (default: {SLIDE_DURATION})")
     split.add_argument("--slide-transition", type=float, default=SLIDE_TRANSITION,
-        help=f"Cross-fade duration between slides in seconds (0 = hard cut, default: {SLIDE_TRANSITION})")
+        help=f"Cross-fade between slides in seconds (0=hard cut, default: {SLIDE_TRANSITION})")
     split.add_argument("--meme-count", type=int, default=None,
-        help="Number of memes to fetch. Defaults to ceil(duration / slide-duration) in split mode, 1 in full mode")
+        help="Number of memes to fetch (default: auto)")
+
+    # --- Dual layout ---
+    dual = parser.add_argument_group("dual layout (side-by-side)")
+    dual.add_argument("--focus", default=None,
+        help="[dual] Focus video for the LEFT panel (filename or path). "
+             "Resolved against assets/dual/focus/. "
+             "Omit to pick a random video from that folder.")
+    dual.add_argument("--focus-start", type=float, default=None,
+        help="[dual] Start offset in the focus video in seconds (default: 0)")
+    dual.add_argument("--focus-max-duration", type=float, default=None,
+        help="[dual] Cap the focus video to this many seconds (default: full length)")
+    dual.add_argument("--distraction", nargs="+", default=None,
+        help="[dual] Distraction video(s) for the RIGHT panel (filename(s) or paths). "
+             "Resolved against assets/dual/distraction/. "
+             "Omit to pick a random video from that folder.")
+    dual.add_argument("--distraction-start", type=float, default=None,
+        help="[dual] Start offset in the first distraction clip (default: random)")
+    dual.add_argument("--distraction-speed", type=float, default=1.0,
+        help="[dual] Distraction playback speed multiplier (default: 1.0)")
+    dual.add_argument("--loop-distraction", action="store_true", default=False,
+        help="[dual] Loop the given distraction clip instead of stitching other "
+             "clips from assets/dual/distraction/ when it is too short (default: stitch)")
+    dual.add_argument("--dual-bg", default=None,
+        help="[dual] Background image for the canvas (filename or path). "
+             "Resolved against assets/dual/backgrounds/. "
+             "Omit to pick a random image from that folder. "
+             "Pass 'none' to use a plain black background.")
 
     # --- Text overlay ---
     txt = parser.add_argument_group("text overlay")
@@ -486,6 +621,15 @@ def main() -> None:
             slide_duration=args.slide_duration,
             slide_transition=args.slide_transition,
             meme_count=args.meme_count,
+            # Dual layout
+            focus_path=args.focus,
+            focus_start=args.focus_start,
+            focus_max_duration=args.focus_max_duration,
+            distraction_path=args.distraction[0] if args.distraction and len(args.distraction) == 1 else args.distraction,
+            distraction_start=args.distraction_start,
+            distraction_speed=args.distraction_speed,
+            loop_distraction=args.loop_distraction,
+            dual_bg_path=None if args.dual_bg and args.dual_bg.lower() == 'none' else args.dual_bg,
             render_preset=args.preset,
             force_cpu=args.cpu,
         )
@@ -500,6 +644,9 @@ def main() -> None:
         sys.exit(1)
     except GameplayVideoError as exc:
         log.error(f"Gameplay video error: {exc}")
+        sys.exit(1)
+    except DualVideoError as exc:
+        log.error(f"Dual video error: {exc}")
         sys.exit(1)
     except SlideshowError as exc:
         log.error(f"Slideshow error: {exc}")
