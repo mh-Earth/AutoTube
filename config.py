@@ -123,12 +123,12 @@ DUAL_DISTRACTION_DIR  = DUAL_DIR / "distraction"         # drop distraction vide
 DUAL_BG_DIR           = DUAL_DIR / "backgrounds"         # background images/videos for the canvas
 
 # Padding / spacing
-DUAL_PAD_X           = 10    # px from left/right canvas edge
-DUAL_GAP             = 00    # px gap between the two panels
+DUAL_PAD_X           = 30    # px from left/right canvas edge
+DUAL_GAP             = 20    # px gap between the two panels
 
 # Square panels — width drives height
 DUAL_PANEL_W         = (VIDEO_W - 2 * DUAL_PAD_X - DUAL_GAP) // 2   # 500px
-DUAL_PANEL_H         = 950                                            # px — adjust freely
+DUAL_PANEL_H         = 700                                            # px — adjust freely
 
 # Horizontal positions
 DUAL_LEFT_X          = DUAL_PAD_X                                     # 30
@@ -138,9 +138,9 @@ DUAL_RIGHT_X         = DUAL_PAD_X + DUAL_PANEL_W + DUAL_GAP           # 550
 DUAL_PANEL_Y         = (VIDEO_H - DUAL_PANEL_H) // 2                  # 710
 
 # Gradient seam — sits between the two panels
-DUAL_GRADIENT_W      = 100                                              # px width of seam overlay
+DUAL_GRADIENT_W      = 60                                              # px width of seam overlay
 DUAL_GRADIENT_X      = DUAL_LEFT_X + DUAL_PANEL_W + DUAL_GAP // 2 - DUAL_GRADIENT_W // 2  # centred in gap
-DUAL_GRADIENT_ALPHA  = 200  # peak opacity (0-255) of seam shadow
+DUAL_GRADIENT_ALPHA  = 180    # peak opacity (0-255) of seam shadow
 
 DUAL_RENDER_FPS      = 24
 
@@ -170,3 +170,54 @@ OUTPUT_PRESET  = "fast"
 
 # Number of CPU threads for ffmpeg encoding (0 = auto-detect all cores)
 OUTPUT_THREADS = 0
+
+# ---------------------------------------------------------------------------
+# Story layout  (layout="story")
+# ---------------------------------------------------------------------------
+
+STORY_DIR              = ASSETS_DIR / "story"
+STORY_BG_DIR           = STORY_DIR / "backgrounds"   # background videos for story mode
+                                                       # falls back to assets/backgrounds/
+
+# Kokoro TTS model cache dir
+STORY_TTS_CACHE_DIR    = ROOT_DIR / ".kokoro_cache"
+
+# Kokoro default voice — see tts.py:KOKORO_VOICES for full list
+STORY_DEFAULT_VOICE    = "af_bella"
+STORY_DEFAULT_SPEED    = 1.0
+
+# Subtitle appearance
+STORY_SUBTITLE_FONT_SIZE   = 62
+STORY_SUBTITLE_TEXT_COLOR  = (255, 255, 255)     # white
+STORY_SUBTITLE_BG_COLOR    = (0, 0, 0)           # black strip background
+STORY_SUBTITLE_BG_OPACITY  = 0.72               # strip opacity
+STORY_SUBTITLE_PADDING     = 32                  # px inside strip
+STORY_SUBTITLE_MARGIN      = 70                  # px from canvas bottom edge
+STORY_SUBTITLE_STROKE_W    = 2                   # px outline (0 = none)
+STORY_SUBTITLE_STROKE_COLOR= (0, 0, 0)
+STORY_SUBTITLE_SHADOW      = True
+STORY_SUBTITLE_SHADOW_COLOR= (0, 0, 0)
+STORY_SUBTITLE_SHADOW_OFF  = (3, 3)
+STORY_SUBTITLE_SHADOW_BLUR = 5
+
+STORY_RENDER_FPS       = 24
+
+# ---------------------------------------------------------------------------
+# Story sticker defaults  (all overridable via CLI or create_sticker())
+# ---------------------------------------------------------------------------
+STICKER_DEFAULT_BG_COLOR     = (255, 60, 80)    # vivid red
+STICKER_DEFAULT_TEXT_COLOR   = (255, 255, 255)  # white
+STICKER_DEFAULT_FONT_SIZE    = 52               # px
+STICKER_DEFAULT_ROTATION     = -6               # degrees
+STICKER_DEFAULT_OPACITY      = 1.0              # 0.0 = invisible, 1.0 = fully opaque
+STICKER_DEFAULT_POSITION     = "top-left"       # "top-left", "top-right", "bottom-left", "bottom-right"
+STICKER_DEFAULT_MARGIN       = 50
+STICKER_DEFAULT_BORDER_RADIUS= 20
+STICKER_DEFAULT_SHADOW       = True
+
+# Subtitle position: "center" (vertically centred) or "bottom"
+STORY_SUBTITLE_POSITION     = "center"
+
+# Highlight box colour and opacity for the active word
+STORY_SUBTITLE_HIGHLIGHT        = (255, 220, 0)    # bright yellow
+STORY_SUBTITLE_BOX_OPACITY      = 0.85             # 0.0 = invisible, 1.0 = solid

@@ -1,0 +1,50 @@
+Write an emotional short life story for a YouTube Shorts video.
+
+Requirements:
+- The story must be written in first-person point of view.
+- Length should be about 500–600 words (suitable for a 45–60 second narration).
+- Start with a powerful hook in the first sentence that grabs attention.
+- The story should describe a personal life event that teaches an important life lesson.
+- Build emotional tension so viewers feel curiosity, sadness, or reflection.
+- End with a meaningful life lesson that feels powerful and relatable.
+
+Structure:
+1. Hook (a shocking or emotional moment)
+2. Brief background
+3. The important event that changed the narrator's life
+4. Realization
+5. A strong life lesson at the end
+
+Tone:
+- Emotional
+- Relatable
+- Simple language
+- Storytelling style suitable for narration
+
+Avoid complicated words. Make it sound natural and engaging for viewers.
+
+-------------------------------------------------------------------------------------------------------------
+
+"Act as a professional scriptwriter for viral YouTube Shorts. Write a first-person emotional story (approx. 500-600 words) about [INSERT TOPIC, e.g., a husband being cheated on / a worker being bullied / a student being underestimated].
+
+Follow this exact structure:
+
+The Hook: Start with a shocking, high-stakes sentence that stops the scroll.
+
+The Burden: Describe the narrator's long-term pain, hard work, or kindness that was taken for granted. Use sensory details (e.g., tired eyes, empty pockets).
+
+The Betrayal: A specific moment where the antagonist (the family member/boss/friend) goes too far or is caught in a lie.
+
+The Snap: The narrator finally stands up for themselves. This must feel earned and powerful.
+
+The Lesson: End with a 2-sentence bolded life lesson that is deep, relatable, and 'quotable.'
+
+Tone Requirements:
+
+Use 'Simple English' (Grade 6 level) so it’s easy to follow for global audiences.
+
+Keep sentences short and punchy for better narration flow.
+
+Avoid 'AI-sounding' clichés. Make it feel like a real person venting their heart out.
+
+Focus on the 'Emotional Payoff'—make the viewer feel like justice was finally served."

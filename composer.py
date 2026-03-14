@@ -22,7 +22,7 @@ from moviepy import CompositeVideoClip, AudioFileClip, VideoFileClip, ImageClip,
 
 import subprocess
 
-from config import VIDEO_FPS, OUTPUT_CODEC, OUTPUT_AUDIO_CODEC, SPLIT_RENDER_FPS, DUAL_RENDER_FPS, OUTPUT_PRESET, OUTPUT_THREADS
+from config import VIDEO_FPS, OUTPUT_CODEC, OUTPUT_AUDIO_CODEC, SPLIT_RENDER_FPS, DUAL_RENDER_FPS, STORY_RENDER_FPS, OUTPUT_PRESET, OUTPUT_THREADS
 from utils import get_logger, ensure_dir, timestamped_filename, format_duration
 
 log = get_logger(__name__)
@@ -434,6 +434,66 @@ def compose_dual_video(
 
     clips = [canvas, focus, distraction, seam, audio] + ([text_overlay] if text_overlay else [])
     _render(composite, audio, output_path, DUAL_RENDER_FPS, clips, preset=preset, force_cpu=force_cpu)
+
+    _print_footer(output_path, time.time() - t0)
+    log.info(f"Saved → {output_path}")
+    return output_path
+
+
+def compose_story_video(
+    background: VideoFileClip,
+    subtitle_clip: ImageClip,
+    audio: AudioFileClip,
+    duration: float,
+    output_dir: Path,
+    filename: str | None = None,
+    sticker_clip: ImageClip | None = None,
+    preset: str = OUTPUT_PRESET,
+    force_cpu: bool = False,
+) -> Path:
+    """
+    Story layout: full-screen background video + animated subtitle clip + TTS audio.
+
+    This function is completely separate from the other layouts — it does not
+    touch any meme, Reddit, music, gameplay, or dual-layout code paths.
+
+    Parameters
+    ----------
+    background    : 1080×1920 background VideoFileClip (looped/trimmed to duration)
+    subtitle_clip : full-canvas RGBA ImageClip from subtitles.create_subtitle_clip()
+    audio         : AudioFileClip from the Kokoro TTS .wav output
+    duration      : story duration in seconds (= TTS audio length)
+    output_dir    : directory to write the final .mp4 to
+    filename      : output filename without extension (None = timestamped)
+    preset        : x264 speed preset (CPU encoding)
+    force_cpu     : skip GPU encoder detection, always use libx264
+    """
+    from config import VIDEO_W, VIDEO_H, STORY_RENDER_FPS
+
+    ensure_dir(output_dir)
+    filename = filename or timestamped_filename("story_video", "mp4")
+    if not filename.endswith(".mp4"):
+        filename += ".mp4"
+    output_path = output_dir / filename
+
+    _, _, encoder_label = get_encoder(force_cpu)
+    _print_header("Story layout", duration, STORY_RENDER_FPS, encoder_label)
+    t0 = time.time()
+
+    def _pin(clip):
+        return clip.with_duration(duration)
+
+    bg   = _pin(background)
+    subs = _pin(subtitle_clip)
+
+    layers = [bg, subs]
+    if sticker_clip is not None:
+        layers.append(_pin(sticker_clip))
+    composite = CompositeVideoClip(layers, size=(VIDEO_W, VIDEO_H))
+    composite = composite.with_duration(duration)
+
+    clips = [bg, subs, audio] + ([sticker_clip] if sticker_clip is not None else [])
+    _render(composite, audio, output_path, STORY_RENDER_FPS, clips, preset=preset, force_cpu=force_cpu)
 
     _print_footer(output_path, time.time() - t0)
     log.info(f"Saved → {output_path}")

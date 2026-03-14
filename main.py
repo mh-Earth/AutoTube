@@ -37,6 +37,19 @@ from config import (
     GAMEPLAY_DIR, SLIDE_DURATION, SLIDE_TRANSITION, SPLIT_RENDER_FPS,
     # Dual layout
     DUAL_FOCUS_DIR, DUAL_DISTRACTION_DIR, DUAL_BG_DIR,
+    # Story layout
+    STORY_BG_DIR,
+    STORY_DEFAULT_VOICE, STORY_DEFAULT_SPEED,
+    STORY_SUBTITLE_FONT_SIZE, STORY_SUBTITLE_TEXT_COLOR,
+    STORY_SUBTITLE_BG_OPACITY, STORY_SUBTITLE_PADDING,
+    STORY_SUBTITLE_MARGIN, STORY_SUBTITLE_STROKE_W, STORY_SUBTITLE_STROKE_COLOR,
+    STORY_SUBTITLE_SHADOW, STORY_SUBTITLE_SHADOW_COLOR,
+    STORY_SUBTITLE_SHADOW_OFF, STORY_SUBTITLE_SHADOW_BLUR,
+    STORY_SUBTITLE_BOX_OPACITY, STORY_SUBTITLE_HIGHLIGHT,
+    STICKER_DEFAULT_BG_COLOR, STICKER_DEFAULT_TEXT_COLOR,
+    STICKER_DEFAULT_FONT_SIZE, STICKER_DEFAULT_ROTATION,
+    STICKER_DEFAULT_OPACITY, STICKER_DEFAULT_POSITION,
+    STICKER_DEFAULT_MARGIN, STICKER_DEFAULT_BORDER_RADIUS, STICKER_DEFAULT_SHADOW,
     # Render
     OUTPUT_PRESET,
 )
@@ -58,6 +71,12 @@ from utils import (
     cleanup_temp_files,
     format_duration,
 )
+from tts import generate_tts, list_voices, TTSError, TTSVoiceError, TTSModelNotFoundError
+from subtitles import create_subtitle_clip, SubtitleError
+from story_video import prepare_story_background, StoryVideoError, StoryVideoNotFoundError
+from sticker import create_sticker, create_part_sticker, StickerError
+from hashtags import generate_metadata, generate_series_metadata
+from composer import compose_story_video
 
 log = get_logger(__name__)
 
@@ -120,6 +139,43 @@ def generate_video(
     dual_bg_path: str | None = None,   # background image path (None = random from dual/backgrounds/; "none" = plain black)
     render_preset: str = OUTPUT_PRESET,
     force_cpu: bool = False,
+    # Story layout
+    story_text: str | None = None,         # story text (use layout="story")
+    story_file: str | None = None,         # path to .txt file (alternative to story_text)
+    story_voice: str = STORY_DEFAULT_VOICE,
+    story_speed: float = STORY_DEFAULT_SPEED,
+    story_video_path: str | None = None,   # background video (None=random from story/backgrounds/ or backgrounds/)
+    story_video_start: float | None = None,
+    story_bg_mode: str = "loop",              # "loop" = repeat same clip, "stitch" = use different clips
+    # Sticker
+    sticker_text: str | None = None,          # None = auto "Part N", "" = no sticker
+    sticker_part: int | None = None,          # part number for auto "Part N" label
+    sticker_bg_color: tuple = STICKER_DEFAULT_BG_COLOR,
+    sticker_text_color: tuple = STICKER_DEFAULT_TEXT_COLOR,
+    sticker_font_size: int = STICKER_DEFAULT_FONT_SIZE,
+    sticker_rotation: float = STICKER_DEFAULT_ROTATION,
+    sticker_opacity: float = STICKER_DEFAULT_OPACITY,
+    sticker_position: str = STICKER_DEFAULT_POSITION,
+    sticker_margin: int = STICKER_DEFAULT_MARGIN,
+    sticker_border_radius: int = STICKER_DEFAULT_BORDER_RADIUS,
+    sticker_shadow: bool = STICKER_DEFAULT_SHADOW,
+    # Hashtags / metadata
+    generate_hashtags: bool = True,           # auto-generate title + hashtags after render
+    story_genre: str = "general",             # drama | horror | funny | motivational | romance | mystery
+    subtitle_font_size: int = STORY_SUBTITLE_FONT_SIZE,
+    subtitle_font_path: str | None = None,
+    subtitle_text_color: tuple = STORY_SUBTITLE_TEXT_COLOR,
+    subtitle_bg_opacity: float = STORY_SUBTITLE_BG_OPACITY,
+    subtitle_box_opacity: float = STORY_SUBTITLE_BOX_OPACITY,  # opacity of the highlight box
+    highlight_color: tuple = STORY_SUBTITLE_HIGHLIGHT,           # box colour
+    subtitle_padding: int = STORY_SUBTITLE_PADDING,
+    subtitle_margin: int = STORY_SUBTITLE_MARGIN,
+    subtitle_stroke_width: int = STORY_SUBTITLE_STROKE_W,
+    subtitle_stroke_color: tuple = STORY_SUBTITLE_STROKE_COLOR,
+    subtitle_shadow: bool = STORY_SUBTITLE_SHADOW,
+    subtitle_shadow_color: tuple = STORY_SUBTITLE_SHADOW_COLOR,
+    subtitle_shadow_offset: tuple = STORY_SUBTITLE_SHADOW_OFF,
+    subtitle_shadow_blur: int = STORY_SUBTITLE_SHADOW_BLUR,
 ) -> Path:
     """
     Run the full pipeline and return the path to the generated MP4.
@@ -143,8 +199,8 @@ def generate_video(
     """
     subreddits = subreddits or DEFAULT_SUBREDDITS
 
-    if layout not in ("full", "split", "dual"):
-        raise ValueError(f"layout must be 'full', 'split', or 'dual', got: {layout!r}")
+    if layout not in ("full", "split", "dual", "story"):
+        raise ValueError(f"layout must be 'full', 'split', 'dual', or 'story', got: {layout!r}")
 
     import math
     n_memes = meme_count or (
@@ -179,6 +235,129 @@ def generate_video(
     if text:
         log.info(f" Text       : \"{text[:50]}\"  [{text_position}, opacity={text_opacity}]")
     log.info("=" * 55)
+
+    # ------------------------------------------------------------------ #
+    # STORY layout — completely separate pipeline (no Reddit, no music)
+    # ------------------------------------------------------------------ #
+    if layout == "story":
+        # ── resolve story text ────────────────────────────────────────────
+        if story_file:
+            fp = Path(story_file)
+            if not fp.exists():
+                raise ValueError(f"Story file not found: {story_file!r}")
+            resolved_text = fp.read_text(encoding="utf-8").strip()
+        elif story_text:
+            resolved_text = story_text.strip()
+        else:
+            raise ValueError(
+                "layout='story' requires --story TEXT or --story-file FILE.\n"
+                "  Example:  uv run generate --layout story --story-file my_story.txt"
+            )
+
+        log.info("[1/4] Generating TTS audio with Kokoro …")
+        import tempfile as _tmp
+        tts_path, subtitle_chunks = generate_tts(
+            text=resolved_text,
+            voice=story_voice,
+            speed=story_speed,
+        )
+        story_duration = subtitle_chunks[-1].end if subtitle_chunks else 0.0
+        if story_duration <= 0:
+            raise TTSError("TTS produced no audio — check your story text.")
+        log.info(f"    Story duration : {format_duration(story_duration)}")
+        log.info(f"    Subtitle chunks: {len(subtitle_chunks)}")
+
+        log.info("[2/4] Loading background video …")
+        log.info(f"    Mode : {story_bg_mode}")
+        bg_clip = prepare_story_background(
+            video_path=story_video_path,
+            duration=story_duration,
+            start=story_video_start,
+            fill_mode=story_bg_mode,
+        )
+
+        log.info("[3/4] Building subtitle clip …")
+        subtitle_clip = create_subtitle_clip(
+            chunks=subtitle_chunks,
+            total_duration=story_duration,
+            font_size=subtitle_font_size,
+            font_path=subtitle_font_path,
+            text_color=subtitle_text_color,
+            bg_opacity=subtitle_bg_opacity,
+            box_opacity=subtitle_box_opacity,
+            highlight_color=highlight_color,
+            padding=subtitle_padding,
+            margin=subtitle_margin,
+            stroke_width=subtitle_stroke_width,
+            stroke_color=subtitle_stroke_color,
+            shadow_enabled=subtitle_shadow,
+            shadow_color=subtitle_shadow_color,
+            shadow_offset=subtitle_shadow_offset,
+            shadow_blur=subtitle_shadow_blur,
+        )
+
+        log.info("[4/5] Building sticker …")
+        _sticker_clip = None
+        # sticker_text="" means explicitly disabled; None means auto
+        if sticker_text != "":
+            _label = sticker_text or (f"Part {sticker_part}" if sticker_part else None)
+            if _label:
+                try:
+                    _sticker_clip = create_sticker(
+                        text=_label,
+                        duration=story_duration,
+                        bg_color=sticker_bg_color,
+                        text_color=sticker_text_color,
+                        font_size=sticker_font_size,
+                        rotation=sticker_rotation,
+                        opacity=sticker_opacity,
+                        position=sticker_position,
+                        margin=sticker_margin,
+                        border_radius=sticker_border_radius,
+                        shadow=sticker_shadow,
+                    )
+                except StickerError as exc:
+                    log.warning(f"Sticker skipped: {exc}")
+
+        log.info("[5/5] Compositing and rendering …")
+        from moviepy import AudioFileClip as _AFC
+        tts_audio = _AFC(str(tts_path))
+        ensure_dir(OUTPUT_DIR)
+        output_path = compose_story_video(
+            background=bg_clip,
+            subtitle_clip=subtitle_clip,
+            audio=tts_audio,
+            sticker_clip=_sticker_clip,
+            duration=story_duration,
+            output_dir=OUTPUT_DIR,
+            filename=output_name,
+            preset=render_preset,
+            force_cpu=force_cpu,
+        )
+
+        cleanup_temp_files()
+        log.info(f"\n✓ Story video saved to: {output_path}")
+
+        # ── generate hashtags + title ──────────────────────────────────────
+        if generate_hashtags:
+            log.info("Generating title & hashtags …")
+            try:
+                meta = generate_metadata(
+                    story_text=resolved_text,
+                    genre=story_genre,
+                    part=sticker_part,
+                    parts=None,
+                    platform="tiktok",
+                )
+                meta.print()
+                # Save alongside the video
+                meta_path = output_path.with_suffix(".txt")
+                meta_path.write_text(meta.full_block, encoding="utf-8")
+                log.info(f"Metadata saved → {meta_path}")
+            except Exception as exc:
+                log.warning(f"Hashtag generation failed: {exc}")
+
+        return output_path
 
     # ------------------------------------------------------------------ #
     # DUAL layout — completely different pipeline
@@ -439,7 +618,7 @@ def _parse_args() -> argparse.Namespace:
 
     # --- Split layout ---
     split = parser.add_argument_group("split layout")
-    split.add_argument("--layout", choices=["full", "split", "dual"], default="full",
+    split.add_argument("--layout", choices=["full", "split", "dual", "story"], default="full",
         help="'full' = single meme fullscreen, 'split' = slideshow+gameplay, 'dual' = side-by-side focus+distraction")
     split.add_argument("--gameplay", nargs="+", default=None,
         help="Gameplay video(s) for the bottom panel (split layout). "
@@ -456,6 +635,79 @@ def _parse_args() -> argparse.Namespace:
         help="Number of memes to fetch (default: auto)")
 
     # --- Dual layout ---
+    # --- Story layout ---
+    story = parser.add_argument_group("story layout (TTS + subtitles)")
+    story.add_argument("--story", default=None, metavar="TEXT",
+        help="[story] Story text to read aloud. Use quotes around the full text. "
+             "Alternatively use --story-file for longer stories.")
+    story.add_argument("--story-file", default=None, metavar="PATH",
+        help="[story] Path to a .txt file containing the story text.")
+    story.add_argument("--voice", default=STORY_DEFAULT_VOICE, metavar="VOICE",
+        help=f"[story] Kokoro TTS voice (default: {STORY_DEFAULT_VOICE}). "
+             "Run --list-voices to see all options.")
+    story.add_argument("--story-speed", type=float, default=STORY_DEFAULT_SPEED,
+        help=f"[story] TTS speech speed multiplier (default: {STORY_DEFAULT_SPEED}). "
+             "0.8 = slower, 1.2 = faster")
+    story.add_argument("--story-video", default=None, metavar="VIDEO",
+        help="[story] Background video filename or path. "
+             "Looks in assets/story/backgrounds/ then assets/backgrounds/ if not specified.")
+    story.add_argument("--story-video-start", type=float, default=None,
+        help="[story] Start time in seconds for the background video (default: random).")
+    story.add_argument("--story-bg-mode", choices=["loop", "stitch"], default="loop",
+        help="[story] How to fill a background video shorter than the story: 'loop' repeats "
+             "the same clip, 'stitch' joins different clips from assets/story/backgrounds/. "
+             "(default: loop)")
+    story.add_argument("--subtitle-size", type=int, default=STORY_SUBTITLE_FONT_SIZE,
+        help=f"[story] Subtitle font size in pixels (default: {STORY_SUBTITLE_FONT_SIZE}).")
+    story.add_argument("--subtitle-color", default=None,
+        help="[story] Subtitle text color as R,G,B (default: 255,255,255).")
+    story.add_argument("--subtitle-opacity", type=float, default=STORY_SUBTITLE_BG_OPACITY,
+        help=f"[story] Subtitle background strip opacity 0.0-1.0 (default: {STORY_SUBTITLE_BG_OPACITY}).")
+    story.add_argument("--box-color", default=None,
+        help="[story] Highlight box colour as R,G,B (default: 255,220,0 = yellow).")
+    story.add_argument("--box-opacity", type=float, default=STORY_SUBTITLE_BOX_OPACITY,
+        help=f"[story] Highlight box opacity 0.0-1.0 (default: {STORY_SUBTITLE_BOX_OPACITY}).")
+    story.add_argument("--subtitle-margin", type=int, default=STORY_SUBTITLE_MARGIN,
+        help=f"[story] Pixels from bottom canvas edge to subtitle strip (default: {STORY_SUBTITLE_MARGIN}).")
+    story.add_argument("--list-voices", action="store_true", default=False,
+        help="[story] Print all available Kokoro TTS voices and exit.")
+
+    # --- Sticker ---
+    stk = parser.add_argument_group("sticker")
+    stk.add_argument("--sticker-text", default=None, metavar="TEXT",
+        help="[sticker] Text on the sticker badge (e.g. 'Part 1', 'NEW', '🔥 POV'). "
+             "Pass an empty string '' to disable the sticker entirely.")
+    stk.add_argument("--sticker-part", type=int, default=None, metavar="N",
+        help="[sticker] Auto-generate 'Part N' label (overridden by --sticker-text).")
+    stk.add_argument("--sticker-bg", default=None, metavar="R,G,B",
+        help="[sticker] Badge background colour as R,G,B (default: 255,60,80).")
+    stk.add_argument("--sticker-color", default=None, metavar="R,G,B",
+        help="[sticker] Badge text colour as R,G,B (default: 255,255,255).")
+    stk.add_argument("--sticker-size", type=int, default=STICKER_DEFAULT_FONT_SIZE,
+        help=f"[sticker] Badge font size in pixels (default: {STICKER_DEFAULT_FONT_SIZE}).")
+    stk.add_argument("--sticker-rotation", type=float, default=STICKER_DEFAULT_ROTATION,
+        help=f"[sticker] Badge rotation in degrees — negative tilts left (default: {STICKER_DEFAULT_ROTATION}).")
+    stk.add_argument("--sticker-opacity", type=float, default=STICKER_DEFAULT_OPACITY,
+        help=f"[sticker] Badge opacity 0.0-1.0 (default: {STICKER_DEFAULT_OPACITY}).")
+    stk.add_argument("--sticker-position",
+        choices=["top-left","top-right","top-center","bottom-left","bottom-right","bottom-center","center"],
+        default=STICKER_DEFAULT_POSITION,
+        help=f"[sticker] Badge position on canvas (default: {STICKER_DEFAULT_POSITION}).")
+    stk.add_argument("--sticker-margin", type=int, default=STICKER_DEFAULT_MARGIN,
+        help=f"[sticker] Pixels from canvas edge (default: {STICKER_DEFAULT_MARGIN}).")
+    stk.add_argument("--sticker-radius", type=int, default=STICKER_DEFAULT_BORDER_RADIUS,
+        help=f"[sticker] Corner rounding radius (default: {STICKER_DEFAULT_BORDER_RADIUS}).")
+    stk.add_argument("--no-sticker-shadow", action="store_true", default=False,
+        help="[sticker] Disable drop shadow on the sticker badge.")
+
+    # --- Hashtags ---
+    ht = parser.add_argument_group("hashtags & metadata")
+    ht.add_argument("--no-hashtags", action="store_true", default=False,
+        help="[hashtags] Skip title/hashtag generation after render.")
+    ht.add_argument("--genre", default="general",
+        choices=["drama","horror","funny","motivational","romance","mystery","general"],
+        help="[hashtags] Story genre — used to tailor hashtag suggestions (default: general).")
+
     dual = parser.add_argument_group("dual layout (side-by-side)")
     dual.add_argument("--focus", default=None,
         help="[dual] Focus video for the LEFT panel (filename or path). "
@@ -576,6 +828,10 @@ def main() -> None:
         list_encoders()
         return
 
+    if args.list_voices:
+        list_voices()
+        return
+
     try:
         text_color    = _parse_color(args.text_color, TEXT_COLOR)
         shadow_color  = _parse_color(args.shadow_color, TEXT_SHADOW_COLOR)
@@ -632,6 +888,33 @@ def main() -> None:
             dual_bg_path=None if args.dual_bg and args.dual_bg.lower() == 'none' else args.dual_bg,
             render_preset=args.preset,
             force_cpu=args.cpu,
+            # Story layout
+            story_text=args.story,
+            story_file=args.story_file,
+            story_voice=args.voice,
+            story_speed=args.story_speed,
+            story_video_path=args.story_video,
+            story_video_start=args.story_video_start,
+            story_bg_mode=args.story_bg_mode,
+            sticker_text=args.sticker_text,
+            sticker_part=args.sticker_part,
+            sticker_bg_color=_parse_color(args.sticker_bg, STICKER_DEFAULT_BG_COLOR),
+            sticker_text_color=_parse_color(args.sticker_color, STICKER_DEFAULT_TEXT_COLOR),
+            sticker_font_size=args.sticker_size,
+            sticker_rotation=args.sticker_rotation,
+            sticker_opacity=args.sticker_opacity,
+            sticker_position=args.sticker_position,
+            sticker_margin=args.sticker_margin,
+            sticker_border_radius=args.sticker_radius,
+            sticker_shadow=not args.no_sticker_shadow,
+            generate_hashtags=not args.no_hashtags,
+            story_genre=args.genre,
+            subtitle_font_size=args.subtitle_size,
+            subtitle_bg_opacity=args.subtitle_opacity,
+            subtitle_box_opacity=args.box_opacity,
+            subtitle_text_color=_parse_color(args.subtitle_color, STORY_SUBTITLE_TEXT_COLOR),
+            highlight_color=_parse_color(args.box_color, STORY_SUBTITLE_HIGHLIGHT),
+            subtitle_margin=args.subtitle_margin,
         )
     except BackgroundVideoError as exc:
         log.error(f"Background video error: {exc}")
@@ -647,6 +930,18 @@ def main() -> None:
         sys.exit(1)
     except DualVideoError as exc:
         log.error(f"Dual video error: {exc}")
+        sys.exit(1)
+    except (TTSError, TTSVoiceError, TTSModelNotFoundError) as exc:
+        log.error(f"TTS error: {exc}")
+        sys.exit(1)
+    except (StoryVideoError, StoryVideoNotFoundError) as exc:
+        log.error(f"Story background video error: {exc}")
+        sys.exit(1)
+    except StickerError as exc:
+        log.error(f"Sticker error: {exc}")
+        sys.exit(1)
+    except SubtitleError as exc:
+        log.error(f"Subtitle error: {exc}")
         sys.exit(1)
     except SlideshowError as exc:
         log.error(f"Slideshow error: {exc}")
